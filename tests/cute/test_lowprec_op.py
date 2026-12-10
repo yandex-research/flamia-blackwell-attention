@@ -318,6 +318,53 @@ def test_compile_caches_disabled():
     assert torch.compiler.config.force_disable_caches or os.environ.get("TORCHINDUCTOR_FORCE_DISABLE_CACHES") == "0"
 
 
+@pytest.mark.parametrize("entry", ["fp8", "fp4"])
+@pytest.mark.parametrize("grad", [False, True], ids=["infer", "train"])
+def test_op_registries_retain_no_tensors(entry, grad):
+    """_op._ENTRIES and _op._DOCS store pure structural skeletons (no live object templates): GPU memory does not grow
+    across distinct sequence lengths, and no torch.Tensor is reachable from the registries."""
+    import gc
+    fn = ENTRIES[entry]
+    allocs = []
+    for s in (640, 768, 896, 1000, 1024):   # batched + ragged (exercises both _ENTRIES and _DOCS)
+        with torch.enable_grad() if grad else torch.no_grad():
+            q, k, v = (_rand((2, s, 8, 128), i).requires_grad_(grad) for i in (1, 2, 3))
+            o = fn(q, k, v, causal=True)
+            if grad:
+                o.backward(_rand(o.shape, 9))
+            del q, k, v, o
+        torch.cuda.synchronize()
+        gc.collect()
+        allocs.append(torch.cuda.memory_allocated())
+    # steady after warmup (first call may allocate tiny fixed device workspaces)
+    assert allocs[-1] - allocs[0] < 64 * 1024, (entry, grad, allocs)
+    seen = set()
+
+    def walk(x):
+        if id(x) in seen or isinstance(x, (int, float, str, bytes, bool, type(None), type, torch.dtype, torch.device)):
+            return
+        if callable(x) or isinstance(x, type(gc)):
+            return
+        seen.add(id(x))
+        assert not isinstance(x, torch.Tensor), f"tensor retained in _op registries: {tuple(x.shape)} {x.dtype}"
+        if isinstance(x, (tuple, list, set, frozenset)):
+            for v in x:
+                walk(v)
+        elif isinstance(x, dict):
+            for v in x.values():
+                walk(v)
+        else:
+            for v in getattr(x, "__dict__", {}).values():
+                walk(v)
+            slots = getattr(type(x), "__slots__", ())
+            for s_ in ((slots,) if isinstance(slots, str) else slots):
+                if hasattr(x, s_):
+                    walk(getattr(x, s_))
+
+    walk(_op._ENTRIES)
+    walk(_op._DOCS)
+
+
 @pytest.mark.parametrize("entry,kw", [("fp4", dict(pv_precision="fp4", backward="fp4")),
                                       ("fp4", dict(deterministic=True)), ("fp8", dict(deterministic=True))])
 def test_op_aliased_inputs(entry, kw):

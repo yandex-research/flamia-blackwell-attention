@@ -40,7 +40,6 @@ inputs of the same metadata (``_probe``); with documents a cold fake call raises
 """
 from __future__ import annotations
 
-import copy
 import dataclasses
 import threading
 from typing import List, Tuple
@@ -75,7 +74,7 @@ _force_disable_compile_caches()
 # ---------------------------------------------------------------------------------------------------------------------
 _PLANS: list = []            # handle -> AttnPlan (kept alive, so id(plan) is never reused)
 _PLAN_HANDLE: dict = {}      # id(plan) -> handle
-_DOCS: list = []             # docs_id -> skeleton (with templates)
+_DOCS: list = []             # docs_id -> skeleton
 _DOCS_ID: dict = {}          # structural key -> docs_id
 _ENTRIES: list = []          # entry -> _Entry
 _ENTRY_ID: dict = {}         # call-signature key -> entry
@@ -94,7 +93,10 @@ def plan_handle(plan) -> int:
 # ---------------------------------------------------------------------------------------------------------------------
 # generic flatten / unflatten of the route's Python objects (Saved, LPMasks, LPDocs, containers)
 # skeleton nodes: ("T", i) tensor i of the flat list | ("tuple"|"list", (children)) | ("dict", keys, (children))
-#                 ("obj", cls, names, (children), template) | ("leaf", value)
+#                 ("obj", cls, names, (children)) | ("leaf", value)
+# Never store the live object in the skeleton: `_DOCS` and `_ENTRIES` are process-lifetime registries, so keeping an
+# instance template would permanently pin every tensor (and autograd graph via out.grad_fn) of the first call of each
+# signature. `_unflatten` instantiates `cls` directly via `object.__new__` and populates every attribute from children.
 # ---------------------------------------------------------------------------------------------------------------------
 
 def _descend_types():
@@ -126,7 +128,7 @@ def _flatten(o, out: list, types):
     if isinstance(o, types):
         names = tuple(_attrs(o))
         ch = [_flatten(getattr(o, n), out, types) for n in names]
-        return ("obj", type(o), names, tuple(c[0] for c in ch), o), any(c[1] for c in ch)
+        return ("obj", type(o), names, tuple(c[0] for c in ch)), any(c[1] for c in ch)
     return ("leaf", o), False
 
 
@@ -141,7 +143,7 @@ def _unflatten(sk, get):
     if kind == "dict":
         return {kk: _unflatten(c, get) for kk, c in zip(sk[1], sk[2])}
     if kind == "obj":
-        new = copy.copy(sk[4])
+        new = object.__new__(sk[1])
         for n, c in zip(sk[2], sk[3]):
             object.__setattr__(new, n, _unflatten(c, get))
         return new
